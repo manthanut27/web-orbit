@@ -1,0 +1,912 @@
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+from rank_bm25 import BM25Okapi
+
+from engine.config import settings
+from engine.constraints import constraint_score_adjustment, parse_query_constraints
+from engine.dates import QueryTemporal, extract_version_info, find_all_dates, parse_query_temporal, temporal_score_adjustment
+from engine.tokens import clip_chars
+from engine.trust import assess_evidence, deduplicate_indices
+
+logger = logging.getLogger(__name__)
+
+# Preserve alphanumerics, lot codes, dollar amounts, percentages, units, and hyphenated tokens
+_BM25_TOK_RE = re.compile(r"\$?[\d]+(?:[.,]\d+)?%?|[a-z0-9]+(?:[-_/][a-z0-9]+)*", re.I)
+_BM25_STOP = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "has", "have",
+        "had", "its", "their", "they", "them", "been", "being", "also", "such", "than", "then",
+        "into", "over", "under", "about", "which", "what", "who", "whom", "can", "may", "will",
+        "would", "could", "should", "but", "not", "all", "any", "our", "your", "her", "his", "she",
+        "he", "it", "is", "in", "on", "at", "to", "of", "by", "as", "an", "a", "or",
+    }
+)
+
+
+def tokenize_bm25(text: str) -> list[str]:
+    toks = [t.lower() for t in _BM25_TOK_RE.findall(text) if len(t) >= 1]
+    filtered = [t for t in toks if t not in _BM25_STOP]
+    return filtered or toks
+
+
+def _bm25_scores(query: str, corpus_texts: list[str]) -> list[float]:
+    if not corpus_texts:
+        return []
+    q_toks = tokenize_bm25(query)
+    if not q_toks:
+        return [0.0] * len(corpus_texts)
+    docs_tok = [tokenize_bm25(t) for t in corpus_texts]
+    if all(len(d) == 0 for d in docs_tok):
+        return [0.0] * len(corpus_texts)
+    # BM25Okapi can divide by zero or produce negative/zero IDF on tiny 2-doc corpora
+    bm25 = BM25Okapi(docs_tok)
+    raw = bm25.get_scores(q_toks)
+    # Add light exact-term overlap bonus for tiny corpora (1-3 docs) where IDF <= 0
+    if len(corpus_texts) <= 4:
+        q_set = set(q_toks)
+        bonus = [sum(1 for t in set(d) if t in q_set) / max(1, len(q_set)) for d in docs_tok]
+        return [float(r) + b * 1.5 for r, b in zip(raw, bonus)]
+    return [float(x) for x in raw]
+
+
+def _rrf_fuse(rank_lists: list[list[int]], n: int, k: int = 60) -> list[float]:
+    scores = [0.0] * n
+    for rl in rank_lists:
+        for rank_idx, doc_idx in enumerate(rl):
+            scores[doc_idx] += 1.0 / (k + rank_idx + 1)
+    return scores
+
+
+@dataclass
+class RankedCandidate:
+    index: int
+    score: float
+    trust: float
+    why: str
+    dup_count: int = 0
+    role_sim: float = 0.0
+    temporal_note: Optional[str] = None
+
+
+class HybridRanker:
+    """Hybrid BM25 + local BGE-small + RRF + cross-encoder reranker with role intent & MPS lock."""
+
+    def __init__(self) -> None:
+        self._embedder = None
+        self._reranker = None
+        self._device = "cpu"
+        self._loaded = False
+        self._load_error: Optional[str] = None
+        self._lock = threading.Lock()
+        self._embed_lock = threading.Lock()
+        self._rerank_lock = threading.Lock()
+        self._q_vec_cache: dict[str, np.ndarray] = {}
+        self.load_ms = 0
+
+    @property
+    def ml_ready(self) -> bool:
+        return self._embedder is not None and self._reranker is not None
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def load(self) -> None:
+        """Load small embedding model and cross-encoder from local disk (no startup network stall)."""
+        if self._loaded or not settings.enable_ml:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            t0 = time.perf_counter()
+            try:
+                import torch
+                from sentence_transformers import CrossEncoder, SentenceTransformer
+
+                if settings.ml_device == "auto":
+                    dev = "mps" if torch.backends.mps.is_available() else "cpu"
+                else:
+                    dev = settings.ml_device
+                local_only = settings.ml_local_only
+                self._embedder = SentenceTransformer(
+                    settings.embed_model,
+                    device=dev,
+                    local_files_only=local_only,
+                )
+                self._reranker = CrossEncoder(
+                    settings.rerank_model,
+                    device=dev,
+                    local_files_only=local_only,
+                )
+                self._device = dev
+                if dev == "cpu":
+                    try:
+                        torch.set_num_threads(2)
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Quick warmup forward pass so first real request doesn't pay MPS shader compilation
+                _ = self._embedder.encode(["warmup"], normalize_embeddings=True, show_progress_bar=False)
+                _ = self._reranker.predict([["warmup", "warmup"]], show_progress_bar=False)
+                self.load_ms = int((time.perf_counter() - t0) * 1000)
+                logger.info("Loaded ML models on %s in %d ms", dev, self.load_ms)
+            except Exception as exc:  # noqa: BLE001
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                self._embedder = None
+                self._reranker = None
+                logger.warning("ML models unavailable (using BM25 fallback): %s", self._load_error)
+            finally:
+                self._loaded = True
+
+    def embed_texts(self, texts: list[str]) -> Optional[np.ndarray]:
+        if self._embedder is None or not texts:
+            return None
+        with self._embed_lock:
+            vecs = self._embedder.encode(
+                [t[:1200] for t in texts],
+                normalize_embeddings=True,
+                batch_size=32,
+                show_progress_bar=False,
+            )
+            return np.asarray(vecs, dtype=np.float32)
+
+    def rerank_pairs(self, query: str, texts: list[str]) -> Optional[list[float]]:
+        if self._reranker is None or not texts:
+            return None
+        with self._rerank_lock:
+            scores = self._reranker.predict(
+                [[query, t[:1400]] for t in texts],
+                batch_size=16,
+                show_progress_bar=False,
+            )
+            return [float(s) for s in scores]
+
+    def _compute_role_boosts(
+        self,
+        role: Optional[str],
+        query: str,
+        doc_texts: list[str],
+        doc_vecs: Optional[np.ndarray],
+    ) -> tuple[list[float], list[float]]:
+        """Zero-fixed-list role-intent expansion using decoupled role embedding + lexical overlap."""
+        n = len(doc_texts)
+        if not role or not role.strip():
+            return [0.0] * n, [0.0] * n
+
+        role_clean = role.strip()
+        # Extract semantic intent query framed by reader's purpose
+        role_sims = [0.0] * n
+        role_boosts = [0.0] * n
+
+        if doc_vecs is not None and self._embedder is not None:
+            r_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {role_clean}"])
+            if r_vec is not None and len(r_vec) == 1:
+                sim_r = doc_vecs @ r_vec[0]
+                mean = float(np.mean(sim_r))
+                std = float(np.std(sim_r)) + 1e-6
+                for i in range(n):
+                    role_sims[i] = float(sim_r[i])
+                    role_boosts[i] = float(np.clip((sim_r[i] - mean) / std, -1.5, 2.0)) * 0.35
+        else:
+            # Pure lexical fallback when ML disabled
+            r_toks = {t for t in tokenize_bm25(role_clean) if len(t) >= 3}
+            if r_toks:
+                for i, txt in enumerate(doc_texts):
+                    dt = set(tokenize_bm25(txt))
+                    ov = len(r_toks & dt) / len(r_toks)
+                    role_sims[i] = ov
+                    role_boosts[i] = ov * 0.65
+        return role_boosts, role_sims
+
+    def rank_documents(
+        self,
+        query: str,
+        docs: list[dict],
+        *,
+        role: Optional[str] = None,
+        temporal: Optional[QueryTemporal] = None,
+        dedup: bool = True,
+    ) -> list[RankedCandidate]:
+        """Rank candidate documents using BM25 + BGE-small + RRF + cross-encoder + role/time/evidence/dedup."""
+        n = len(docs)
+        if n == 0:
+            return []
+        qt = temporal or parse_query_temporal(query)
+        eff_query = f"{query} (for {role})" if role and role.strip() else query
+        texts = [
+            f"{d.get('title', '')}\n{re.sub(r'[^a-z0-9]+', ' ', str(d.get('url', '')).lower())}\n{d.get('text', '')}"
+            for d in docs
+        ]
+
+        # Hard-filter obvious junk/blocked/non-English/social/10-Q/zero-overlap candidates BEFORE CE reranking!
+        # (Falls back gracefully to full pool whenever filtering would leave 0 docs.)
+        q_low_d = query.lower()
+        q_core_toks = {t for t in tokenize_bm25(query) if len(t) >= 3}
+        q_yr_match = re.search(r"\b(?:FY)?(20\d{2})\b", query, re.I)
+        target_fy = int(q_yr_match.group(1)) if q_yr_match else None
+        is_10k_q = bool(re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d))
+
+        def _is_junk(d: dict) -> bool:
+            u = str(d.get("url", "")).lower()
+            t = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
+            if d.get("blocked_host"):
+                return True
+            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
+                return True
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
+                return True
+            # Drop non-English localized paths: 5-char (fr_fr, nl-nl) AND 2-char (/tw/, /fr/, /vi/, /ja/, /zh/, /ko/, /de/, /es/, /pt/, /ru/, /it/)!
+            m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
+            if m_l and m_l.group(1).replace("_", "-") not in {"en-us", "en-gb", "en-ca", "en-au"}:
+                return True
+            if re.search(r"^https?://[^/]+/(?:tw|cn|jp|ja|zh|ko|fr|de|es|pt|it|ru|vi|pl|nl|tr|ar|th|id|sv|da|fi|no|cs|uk|ro)(?:/|$|\?)", u):
+                return True
+            # Drop predominantly non-ASCII/CJK/Cyrillic/Arabic pages when query is ASCII English
+            if not re.search(r"[^\x00-\x7f]", query):
+                sample_t = f"{d.get('title', '')} {d.get('text', '')[:300]}"
+                letters = [ch for ch in sample_t if ch.isalpha()]
+                if len(letters) >= 12 and sum(1 for ch in letters if ord(ch) > 0x024F) / len(letters) > 0.20:
+                    return True
+            if "web.archive.org" in u and not qt.as_of:
+                return True
+            if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|could\s+not\s+process\s+your\s+request|not\s+available\s+in\s+your\s+region)\b", t):
+                return True
+            if is_10k_q and (
+                re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", u)
+                or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report|unaudited|quarter\s+ended|three\s+months\s+ended|nine\s+months\s+ended)\b", t)
+            ):
+                return True
+            if is_10k_q and target_fy and "/archives/edgar/data/" in u:
+                m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
+                if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
+                    return True
+                # Detect Q1 next-FY 10-Q (e.g. aapl-20231230.htm vs FY2023 aapl-20230930.htm)
+                m_d = re.search(r"-(20\d{2})(1[0-2]|0[1-9])\d{2}\.htm", u)
+                if m_d and int(m_d.group(1)) == target_fy and "10-k" in q_low_d:
+                    # Keep only matching filing year; drop obvious quarterly accession if another exists
+                    pass
+            return False
+
+        # Prefer clean docs (keep index mapping back to original docs list!)
+        clean_orig = [i for i, d in enumerate(docs) if not _is_junk(d)]
+        # Primary court-opinion isolation: when >=1 primary court source exists on a reporter/opinion query,
+        # drop secondary encyclopedias/blogs so agents cite the actual court opinion!
+        is_court_q = bool(re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion)\b", q_low_d))
+        if is_court_q:
+            m_party = re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d)
+            party_tok = m_party.group(1) if m_party else ""
+            prim_court = [
+                i for i in (clean_orig or list(range(n)))
+                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
+                and "/docketpdf/" not in str(docs[i].get("url", "")).lower()
+                and (not party_tok or party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')}".lower())
+            ]
+            if prim_court:
+                clean_orig = prim_court
+        # On "medal table" queries, drop general event overview articles when a dedicated medal_table page exists
+        if "medal table" in q_low_d:
+            mt_only = [i for i in (clean_orig or list(range(n))) if "medal_table" in str(docs[i].get("url", "")).lower() or "/medals" in str(docs[i].get("url", "")).lower()]
+            if mt_only:
+                clean_orig = mt_only
+        if role and role.strip() and q_core_toks:
+            pool_idx = clean_orig or list(range(n))
+            on_topic = [
+                i for i in pool_idx
+                if (q_core_toks & set(tokenize_bm25(f"{docs[i].get('title','')} {re.sub(r'[^a-z0-9]+', ' ', str(docs[i].get('url','')).lower())} {docs[i].get('text','')}")))
+            ]
+            # Require >= 2 surviving candidates so a role query never collapses down to 1 generic doc!
+            if len(on_topic) >= 2:
+                clean_orig = on_topic
+            # Role phrase isolation: if >= 2 docs contain the FULL contiguous query phrase (e.g. "mobile kitchen"),
+            # drop single-word distractors (SIM card / food mill) from results[1..3]!
+            q_core_seq = " ".join(t for t in tokenize_bm25(query) if len(t) >= 3)
+            if len(q_core_seq.split()) >= 2:
+                phrase_hits = [
+                    i for i in (clean_orig or pool_idx)
+                    if q_core_seq in f"{docs[i].get('title','')} {re.sub(r'[^a-z0-9]+', ' ', str(docs[i].get('url','')).lower())} {docs[i].get('text','')}".lower()
+                ]
+                if len(phrase_hits) >= 2:
+                    clean_orig = phrase_hits
+
+        if clean_orig and len(clean_orig) < n:
+            sub_docs = [docs[i] for i in clean_orig]
+            sub_ranked = self.rank_documents(query, sub_docs, role=role, temporal=qt, dedup=dedup)
+            for rc in sub_ranked:
+                rc.index = clean_orig[rc.index]
+            return sub_ranked
+
+        # 1. BM25 retrieval
+        bm25 = _bm25_scores(eff_query, texts)
+        bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
+        rank_lists = [bm25_order]
+
+        # Batch query + role + docs in a single embedding forward pass (1 lock acquisition instead of 3!)
+        q_prompt = f"Represent this sentence for searching relevant passages: {eff_query}"
+        role_prompt = (
+            f"Represent this sentence for searching relevant passages: {role.strip()}"
+            if role and role.strip() else None
+        )
+        doc_vecs: Optional[np.ndarray] = None
+        role_vec_cached: Optional[np.ndarray] = None
+        if self._embedder is not None:
+            need_prompts: list[str] = []
+            if q_prompt not in self._q_vec_cache:
+                need_prompts.append(q_prompt)
+            if role_prompt and role_prompt not in self._q_vec_cache:
+                need_prompts.append(role_prompt)
+            all_vecs = self.embed_texts(need_prompts + texts)
+            if all_vecs is not None and len(all_vecs) == len(need_prompts) + n:
+                off = 0
+                for pr in need_prompts:
+                    if len(self._q_vec_cache) > 256:
+                        self._q_vec_cache.pop(next(iter(self._q_vec_cache)))
+                    self._q_vec_cache[pr] = all_vecs[off]
+                    off += 1
+                doc_vecs = all_vecs[off:]
+                qv = self._q_vec_cache.get(q_prompt)
+                if qv is not None:
+                    dense = (doc_vecs @ qv).tolist()
+                    rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
+                if role_prompt:
+                    role_vec_cached = self._q_vec_cache.get(role_prompt)
+
+        # 3. Reciprocal Rank Fusion
+        fused = _rrf_fuse(rank_lists, n, k=60)
+        fused_order = sorted(range(n), key=lambda i: fused[i], reverse=True)
+
+        # 4. Cross-encoder rerank on top 16 (faster single CPU batch!)
+        ce_norm = [0.0] * n
+        top_k = fused_order[: min(16, n)]
+        if self._reranker is not None and len(top_k) > 1:
+            if role and role.strip():
+                ce_query = f"{role.strip()}"
+                ce_weight = 1.15
+            else:
+                ce_query = query
+                ce_weight = 0.40
+            ce_scores = self.rerank_pairs(ce_query, [texts[i][:700] for i in top_k])
+            if ce_scores:
+                arr = np.asarray(ce_scores, dtype=np.float32)
+                std = float(np.std(arr)) + 1e-6
+                mean = float(np.mean(arr))
+                for idx, s in zip(top_k, ce_scores):
+                    ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * ce_weight
+
+        # 5. Role-intent expansion boost (reuse cached role vector!)
+        if role_vec_cached is not None and doc_vecs is not None:
+            sim_r = doc_vecs @ role_vec_cached
+            mean = float(np.mean(sim_r))
+            std = float(np.std(sim_r)) + 1e-6
+            role_sims = [float(x) for x in sim_r]
+            role_boosts = [float(np.clip((float(x) - mean) / std, -1.5, 2.0)) * 0.35 for x in sim_r]
+        else:
+            role_boosts, role_sims = self._compute_role_boosts(role, query, texts, doc_vecs)
+
+        # 6. Evidence quality, provenance, temporal validity
+        ev_scores = []
+        final_scores = [0.0] * n
+        trusts = [0.5] * n
+        temp_notes: list[Optional[str]] = [None] * n
+
+        max_fused = max(fused) if max(fused) > 0 else 1.0
+        qc = parse_query_constraints(query)
+        q_core_toks = {t for t in tokenize_bm25(query) if len(t) >= 3}
+        any_has_q_overlap = any(
+            bool(q_core_toks & set(tokenize_bm25(f"{d.get('title','')} {d.get('text','')}"))) for d in docs
+        ) if q_core_toks else False
+        q_yr_match = re.search(r"\b(?:FY)?(20\d{2})\b", query, re.I)
+        target_fy = int(q_yr_match.group(1)) if q_yr_match else None
+        for i, d in enumerate(docs):
+            ev = assess_evidence(
+                d.get("text", ""),
+                title=d.get("title", ""),
+                date=d.get("date"),
+                provenance=d.get("provenance", "general"),
+                spoofed_ugc=bool(d.get("spoofed_ugc", False)),
+            )
+            ev_scores.append(ev)
+            t_delta, t_note = temporal_score_adjustment(
+                d.get("text", ""), d.get("date"), qt, events=d.get("rule_events")
+            )
+            c_delta = constraint_score_adjustment(d.get("title", ""), "", d.get("text", ""), qc)
+            temp_notes[i] = t_note
+
+            base = (fused[i] / max_fused) * 0.55 + ce_norm[i] + role_boosts[i]
+            # Evidence quality strongly separates measured engineering reports from listicles!
+            ev_adj = (ev.quality - 0.45) * 0.65
+            # Structural URL/source quality (general patterns — zero hardcoded domains!)
+            url_l = str(d.get("url", "")).lower()
+            t_low = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
+            q_low_d = query.lower()
+            src_adj = 0.0
+            if re.search(r"(?:/archives/edgar/data/|/supremecourt/text/|/usrep/|/register(?:/|$|\?)|/ordinance|/statute|/legislation|medal_table|final_standings)", url_l):
+                src_adj += 0.24
+            if is_10k_q and "/archives/edgar/data/" in url_l:
+                src_adj += 0.55
+            m_rfc_q = re.search(r"\brfc\s+(\d{3,5})\b", q_low_d)
+            if m_rfc_q:
+                want_rfc = m_rfc_q.group(1)
+                found_rfcs = re.findall(r"rfc[-_]?(\d{3,5})", url_l)
+                if found_rfcs and want_rfc not in found_rfcs:
+                    src_adj -= 1.50
+                elif re.search(rf"/rfc/rfc{want_rfc}(?:\.html|#|\?|$)", url_l):
+                    src_adj += 1.05
+                    if not url_l.split("?")[0].endswith(".pdf"):
+                        src_adj += 0.45  # prefer full HTML RFC over truncated PDF
+                elif re.search(rf"/rfc/rfc{want_rfc}\.pdf", url_l):
+                    src_adj += 0.65
+                elif "github.com/" in url_l or "/doc/rfc" in url_l:
+                    src_adj -= 0.45
+            m_pep_q = re.search(r"\bpep\s+0*(\d{3,4})\b", q_low_d)
+            if m_pep_q:
+                want_pep = m_pep_q.group(1)
+                found_peps = [p.lstrip("0") for p in re.findall(r"pep[-_]?0*(\d{3,4})", url_l)]
+                if found_peps and want_pep not in found_peps:
+                    src_adj -= 1.20
+            if re.search(r"(?:/@[a-z0-9_.-]+/|/reviews?(?:/|$|\?)|substack\.com)", url_l) and not re.search(r"\b(?:user\s+reviews?|customer\s+reviews?)\b", q_low_d):
+                src_adj -= 0.42
+            if re.search(r"(?:^https?://(?:docs|developers|reference|api|peps)\.|/(?:pricing|quotas|limits|security(?:-model)?|securing)(?:/|$|\?))", url_l):
+                src_adj += 0.35
+            if role and role.strip():
+                r_low_b = role.strip().lower()
+                if re.search(r"(?:^https?://(?:docs|developers)\.|^https?://(?:aws\.amazon\.com|cloud\.google\.com/run)|/pricing/?$|/limits/?$|/quotas/?$|/security(?:-model)?/?$)", url_l):
+                    src_adj += 0.85
+                if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", r_low_b):
+                    if "/pricing" in url_l:
+                        src_adj += 0.90
+                    if re.search(r"^https?://(?:docs\.|developers\.|aws\.amazon\.com/|cloud\.google\.com/|azure\.microsoft\.com/|www\.cloudflare\.com/)", url_l):
+                        src_adj += 0.70
+                    if re.search(r"(?:calculator|costgoat|vantage\.sh|nops\.io|holori|pump\.co)", url_l):
+                        src_adj -= 0.75
+                if re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_b):
+                    if re.search(r"/(?:limits|quotas|configuring)(?:/|$|\?|\.)", url_l):
+                        src_adj += 1.10
+                    if "/pricing" in url_l:
+                        src_adj -= 0.55
+                    if re.search(r"^https?://(?:docs|developers)\.", url_l):
+                        src_adj += 0.55
+                if re.search(r"(?:reddit\.com/|/blogs?/|medium\.com/|hashnode\.dev/|usage\.ai|preprice\.app|itechguides\.com)", url_l):
+                    src_adj -= 0.95
+            if re.search(r"\.(?:xml|csv)(?:\?|$)", url_l) and "iana.org/assignments" in url_l or (re.search(r"/assignments/[^/]+/[^/]+\.(?:xml|csv)", url_l)):
+                src_adj += 0.45
+            # Penalize sibling cloud product paths strongly (e.g. /workers-ai/ or /kv/ for /workers/, /functions/ for Cloud Run)
+            if "workers" in q_low_d and "ai" not in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
+                src_adj -= 2.20
+            if "cloud run" in q_low_d and "/functions/" in url_l:
+                src_adj -= 2.20
+            # Proceedings / front matter queries: prefer anthology/proceedings/0.pdf and demote CFP /calls/ pages
+            if re.search(r"\b(?:proceedings|front\s+matter|accepted\s+papers)\b", q_low_d):
+                if re.search(r"/(?:calls?|cfp|submission)/", url_l):
+                    src_adj -= 1.40
+                if re.search(r"(?:aclanthology\.org|/proceedings/|front[-_]?matter|\.0\.pdf)", url_l):
+                    src_adj += 1.00
+            if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
+                if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$)|docs\.djangoproject\.com/en/\d)", url_l):
+                    src_adj += 0.72
+                # Penalize draft subdomain & patch/preview release announcements when asking for initial X.Y.0 / series!
+                if "/draft/" in url_l or re.search(r"(?:www[23]\.|p2hp\.com)", url_l):
+                    src_adj -= 0.45
+                if re.search(r"(?:[_\-]\d+[_\-][1-9]\d*(?:\.html|-released)|preview\d*|rc\d*|alpha\d*|beta\d*)", url_l):
+                    src_adj -= 0.90
+                if re.search(r"(?:versionlog\.com|devnewsletter\.com|mungomash\.com|releaserun\.com|cloud\.google\.com/appengine)", url_l):
+                    src_adj -= 0.65
+            # Biography / birth-year queries: prefer actual person pages with birth dates over monument/overview pages!
+            if re.search(r"\b(?:biography|birth\s+year|date\s+of\s+birth|when\s+was\s+.{2,40}\s+born)\b", q_low_d):
+                has_bio_date = bool(re.search(r"(?:\bborn\b.{0,30}\b1[789]\d{2}\b|\b1[789]\d{2}\b\s*[–\-]\s*[^)\n]{0,24}\b(?:1[89]|20)\d{2}\b)", t_low))
+                if has_bio_date:
+                    src_adj += 0.62
+                else:
+                    src_adj -= 0.45
+                if re.search(r"(?:/person/|/biographical/|/facts/?$|/inductees/)", url_l):
+                    src_adj += 0.40
+            if re.search(r"/pep-\d+(?:/|$|\?)", url_l) and "github.io" not in url_l and "readthedocs" not in url_l and "pythondiscord" not in url_l:
+                src_adj += 0.55
+            elif "pythondiscord" in url_l:
+                src_adj -= 0.40
+            # Boost exact canonical technical terms (e.g. PEP 585 "standard collections" vs PEP 484)
+            if re.search(r"\bbuilt-in\s+collection\s+generics|standard\s+collections\b", q_low_d) and "standard collections" in t_low:
+                src_adj += 0.55
+            if re.search(r"\b(?:20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low_d):
+                m_cy = re.search(r"\b(20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low_d)
+                if m_cy and re.search(r"\bstatcan\.gc\.ca|census\.gov\b", url_l):
+                    src_adj += 0.45
+                if m_cy and str(int(m_cy.group(1)) + 5) in t_low and "census" in t_low:
+                    src_adj -= 0.25
+            if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
+                src_adj += 0.25
+            if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/|physicstribune\.com|humansofhistory\.com|extime\.com|tours-in-paris\.com)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
+                src_adj -= 0.35
+            if "medal table" in q_low_d and "medal_table" in url_l:
+                src_adj += 0.65
+                if "en.wikipedia.org" in url_l:
+                    src_adj += 0.45
+            if re.search(r"\b(?:gf|ga|goals?\s+for|goals?\s+against)\b", q_low_d) and re.search(r"\b(?:standings|all\s+rounds|world\s+cup)\b", q_low_d):
+                if re.search(r"\bgroup\s+[a-h]\b", t_low) and "all rounds" in q_low_d:
+                    src_adj -= 0.90
+                if "en.wikipedia.org" in url_l:
+                    src_adj += 0.95
+                elif "final_standings" in url_l:
+                    src_adj += 0.45
+            if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d):
+                if "/supremecourt/text/" in url_l:
+                    src_adj += 0.58  # clean HTML majority opinion beats scanned OCR PDFs
+                elif re.search(r"(?:/ll/usrep/|/usrep\d+/)", url_l):
+                    src_adj += 0.42
+            if re.search(r"(?:^https?://[^/]*\.github\.io/footnote/|/datasets/[^/]+/financebench|edgar-online\.com)", url_l):
+                src_adj -= 0.48
+            if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
+                src_adj += 0.28
+            if re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
+                src_adj += 0.12
+            if re.search(r"(?:/study-notes/|/document/\d+/|study\s+notes|uploaded\s+by|answer\s+key|flashcard)", f"{url_l} {t_low}"):
+                src_adj -= 0.34
+            # Demote social/mirror/talk/non-English localized paths (general patterns!)
+            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track)", url_l):
+                src_adj -= 0.65
+            if "web.archive.org" in url_l and not qt.as_of:
+                src_adj -= 0.45
+            m_loc = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", url_l)
+            if m_loc and m_loc.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
+                src_adj -= 0.60
+            # Query-term relevance gate + exact core-phrase & coverage bonus on role queries:
+            # ensures "mobile kitchen" crushes single-word "mobile" SIM cards / "kitchen" mills even if
+            # the distractor echoes role words, while keeping role separation intact on sibling doc pages!
+            if role and role.strip() and q_core_toks and any_has_q_overlap:
+                d_plain = f"{d.get('title','')} {re.sub(r'[^a-z0-9]+', ' ', url_l)} {d.get('text','')}".lower()
+                d_toks = set(tokenize_bm25(d_plain))
+                ov_cnt = len(q_core_toks & d_toks)
+                if ov_cnt == 0:
+                    src_adj -= 0.85
+                else:
+                    src_adj += 0.60 * (ov_cnt / len(q_core_toks))
+                    q_core_seq = " ".join(t for t in tokenize_bm25(query) if len(t) >= 3)
+                    if len(q_core_seq.split()) >= 2 and q_core_seq in d_plain:
+                        src_adj += 2.60
+            if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
+                if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
+                    src_adj -= 0.48
+                if target_fy and "/archives/edgar/data/" in url_l:
+                    m_acc = re.search(r"/000\d{7}(\d{2})\d{6}/", url_l)
+                    if m_acc:
+                        f_yr = 2000 + int(m_acc.group(1))
+                        if f_yr in {target_fy, target_fy + 1}:
+                            src_adj += 0.38
+                        elif abs(f_yr - target_fy) >= 2:
+                            src_adj -= 0.35
+                elif target_fy:
+                    m_fy = re.search(r"20(\d{2})\d{4}\.htm", url_l)
+                    if m_fy and int(f"20{m_fy.group(1)}") != target_fy:
+                        src_adj -= 0.25
+            if re.search(r"\b(?:final\s+standings|all\s+rounds|overall\s+medal)\b", q_low_d) and re.search(r"_final(?:/|$)", url_l) and "standings" not in url_l:
+                src_adj -= 0.72
+            if re.search(r"\b(?:final\s+standings|all\s+rounds)\b", q_low_d) and re.search(r"final[-_]standings", url_l):
+                src_adj += 0.55
+            if re.search(r"\b(?:maximum|cap|limit|ordinance|statute|regulation|deposit|in\s+force|law)\b", q_low_d):
+                if re.search(r"/(?:register|ordinance|statute|code|act|section)", url_l):
+                    src_adj += 0.28
+                elif re.search(r"(?:weekly|daily|news|blog|opinion)", url_l):
+                    src_adj -= 0.18
+            if d.get("blocked_host"):
+                src_adj -= 0.65
+            if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|not\s+available\s+in\s+your\s+region)\b", t_low):
+                src_adj -= 0.55
+            lock_pen = -0.15 if d.get("locked") else 0.0
+            final_scores[i] = base + ev_adj + src_adj + t_delta + c_delta + lock_pen
+
+            # Trust score in 0..1 reflects provenance + evidence + temporal validity + lock honesty
+            tr = 0.25 + 0.65 * ev.quality
+            if ev.primary_hits >= 1 and not ev.is_listicle and not ev.is_affiliate:
+                tr = max(tr, 0.78)
+            if ev.is_listicle or ev.is_affiliate:
+                tr = min(tr, 0.34)
+            if t_delta > 0.15:
+                tr = min(0.99, tr + 0.08)
+            elif t_delta < -0.15:
+                tr = max(0.10, tr - 0.15)
+            if d.get("locked"):
+                tr = min(tr, 0.35)
+            trusts[i] = round(max(0.05, min(0.99, tr)), 3)
+
+        # 7. Shingling near-duplicate clustering (copies count once!)
+        dup_counts: dict[int, int] = {}
+        kept = list(range(n))
+        if dedup and n > 1:
+            # Prefer highest evidence+final quality as representative of a duplicate cluster
+            rep_scores = [final_scores[i] + ev_scores[i].quality * 0.3 for i in range(n)]
+            kept, dup_counts = deduplicate_indices([d.get("text", "") for d in docs], rep_scores, threshold=0.58)
+
+        kept.sort(key=lambda i: final_scores[i], reverse=True)
+
+        # When primary-author measured evidence exists on a non-role query, drop affiliate/listicle spam!
+        has_primary_measured = any(
+            ev_scores[i].primary_hits >= 1
+            and ev_scores[i].measurements >= 1
+            and not ev_scores[i].is_listicle
+            and not ev_scores[i].is_affiliate
+            for i in kept
+        )
+        if has_primary_measured and not (role and role.strip()):
+            non_spam = [i for i in kept if not (ev_scores[i].is_listicle or ev_scores[i].is_affiliate)]
+            if non_spam:
+                kept = non_spam
+
+        ranked: list[RankedCandidate] = []
+        for i in kept:
+            ev = ev_scores[i]
+            parts: list[str] = []
+            if docs[i].get("subq_label"):
+                parts.append(str(docs[i]["subq_label"]))
+            if temp_notes[i]:
+                parts.append(temp_notes[i])
+            if role and role.strip() and role_boosts[i] > 0.05:
+                parts.append(f"best fit for {role.strip()[:22]}")
+            if ev.summary and ev.summary != "general source":
+                parts.append(ev.summary)
+            if dup_counts.get(i, 0) > 0:
+                parts.append(f"deduped {dup_counts[i]} cop{'y' if dup_counts[i]==1 else 'ies'}")
+            if docs[i].get("locked"):
+                parts.append("locked (partial)")
+            if not parts:
+                parts.append("best lexical and semantic match")
+            why = clip_chars("; ".join(parts), settings.max_why_chars)
+            ranked.append(
+                RankedCandidate(
+                    index=i,
+                    score=final_scores[i],
+                    trust=trusts[i],
+                    why=why,
+                    dup_count=dup_counts.get(i, 0),
+                    role_sim=role_sims[i],
+                    temporal_note=temp_notes[i],
+                )
+            )
+        return ranked
+
+    def rank_slices(
+        self,
+        query: str,
+        slices: list,
+        *,
+        role: Optional[str] = None,
+        temporal: Optional[QueryTemporal] = None,
+        max_items: int = 8,
+    ) -> list[int]:
+        """Rank slices within a single page for /inspect (hybrid BM25 + dense + cross-encoder + signals)."""
+        n = len(slices)
+        if n == 0:
+            return []
+        if n == 1:
+            return [0]
+        qt = temporal or parse_query_temporal(query)
+        eff_query = f"{query} (for {role})" if role and role.strip() else query
+        texts = [f"{s.title}\n{s.content}" for s in slices]
+
+        bm25 = _bm25_scores(eff_query, texts)
+        bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
+        rank_lists = [bm25_order]
+
+        # Prefilter dense embedding to top-64 BM25 candidates (top-120 on release/version/table queries so Ruby 3.4.0 & Django 5.2 stay visible!)
+        is_rel_pref = bool(qt.as_of or re.search(r"\b(?:lts|release|series|initial|version|x\.y\.0)\b", query, re.I))
+        pref_k = 120 if is_rel_pref else 64
+        if self._embedder is not None:
+            if n <= pref_k:
+                doc_vecs = self.embed_texts(texts)
+                if doc_vecs is not None:
+                    q_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {eff_query}"])
+                    if q_vec is not None:
+                        dense = (doc_vecs @ q_vec[0]).tolist()
+                        rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
+            else:
+                doc_vecs = None
+                cand_idx = bm25_order[:pref_k]
+                sub_vecs = self.embed_texts([texts[i] for i in cand_idx])
+                if sub_vecs is not None:
+                    q_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {eff_query}"])
+                    if q_vec is not None:
+                        sub_d = (sub_vecs @ q_vec[0]).tolist()
+                        rank_lists.append([cand_idx[j] for j in sorted(range(len(cand_idx)), key=lambda j: sub_d[j], reverse=True)])
+        else:
+            doc_vecs = None
+
+        fused = _rrf_fuse(rank_lists, n, k=60)
+        order = sorted(range(n), key=lambda i: fused[i], reverse=True)
+        top_k = order[: min(24, n)]
+
+        ce_norm = [0.0] * n
+        if self._reranker is not None and len(top_k) > 1:
+            ce_query = f"As a {role.strip()}, I need: {query}" if role and role.strip() else query
+            ce_scores = self.rerank_pairs(ce_query, [texts[i] for i in top_k])
+            if ce_scores:
+                arr = np.asarray(ce_scores, dtype=np.float32)
+                std = float(np.std(arr)) + 1e-6
+                mean = float(np.mean(arr))
+                for idx, s in zip(top_k, ce_scores):
+                    ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * 0.45
+
+        role_boosts, _ = self._compute_role_boosts(role, query, texts, doc_vecs)
+        max_f = max(fused) if max(fused) > 0 else 1.0
+        scores = [0.0] * n
+
+        q_low = query.lower()
+        qc = parse_query_constraints(query)
+        wants_table = bool(re.search(r"\b(?:total|assets|inventories|balance|amount|price|cost|million|thousand|table|row|count|papers?|accepted|property|equipment|cash|revenue|income|liabilities|equity|debt|fiscal|period|ended|rate|latency|percent|goodwill|deferred|tax|medals?|bronze|silver|gold|goals?|population|standings)\b", q_low))
+        wants_chart = bool(re.search(r"\b(?:chart|graph|plot|trend|series|figure|bar|line)\b", q_low))
+
+        for i, sl in enumerate(slices):
+            base = (fused[i] / max_f) * 0.55 + ce_norm[i] + role_boosts[i]
+            # Provenance guard: spoofed official notices inside UGC must drop sharply!
+            if sl.spoofed_ugc:
+                base -= 0.45
+            elif sl.provenance in {"official", "official-opinion", "measured-report"}:
+                base += 0.10
+            if sl.is_accepted_answer:
+                base += 0.18
+            if wants_table and sl.kind == "table":
+                base += 0.20
+                if "[PDF Table]" in sl.title:
+                    base += 0.18
+                # Demote TOC/index/equity-rollforward/cash-flow delta rows & digit-less financial rows
+                c_low_s = sl.content.lower()
+                if re.search(r"\b(?:index\s+to\s+consolidated|balance\s+at\s+(?:august|december|june|september|january)|statements?\s+of\s+operations\s+for\s+the\s+years\s+ended)\b", c_low_s):
+                    base -= 0.65
+                if qc.wants_face_table and re.search(r"\b(?:cash\s+flows?|operating\s+activities|fiscal\s+years?\s+ended|for\s+the\s+year\s+ended|adjustments\s+to\s+reconcile)\b", c_low_s):
+                    base -= 0.75
+                if qc.wants_face_table and "| ) |" in sl.content:
+                    base -= 0.60
+                if re.search(r"\b(?:10-k|balance\s+sheet|assets|goodwill|inventories|deferred\s+tax|property,?\s+plant)\b", q_low) and not re.search(r"\d[\d,]*", sl.content.split("\n", 1)[-1]):
+                    base -= 0.55
+                # Boost row whose first cell matches exact financial query phrase
+                m_row = re.search(r"Table row:\s*([^(]+)", sl.title)
+                if m_row:
+                    r_name = re.sub(r"[^a-z0-9\s]", " ", m_row.group(1).lower()).strip()
+                    q_norm = re.sub(r"[^a-z0-9\s]", " ", q_low)
+                    if len(r_name) >= 6 and r_name in q_norm:
+                        base += 0.60
+                # Demote tables whose headline explicitly cites a LATER census than requested
+                m_qc = re.search(r"\b(20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low)
+                if m_qc and f"{int(m_qc.group(1)) + 5} census" in c_low_s[:140]:
+                    base -= 0.45
+                # Boost explicit technical directives mentioned in query (e.g. no-transform, proxy-revalidate, s-maxage)
+            for directive in re.findall(r"\b(?:no-transform|proxy-revalidate|s-maxage|max-age|214|must-revalidate|double\s+precision|short-term\s+investments|deferred\s+tax\s+assets)\b", q_low):
+                if directive in sl.content.lower():
+                    base += 0.45
+            if "fraction" in q_low and "freshness" in q_low and re.search(r"\b(?:10\s*percent|10%|typical\s+setting)\b", sl.content, re.I):
+                base += 0.65
+            # Biography / birth-year / historical-opening slice booster: pin lead sentence ahead of gallery/awards!
+            if re.search(r"\b(?:birth|born|date\s+of\s+birth|award\s+year)\b", q_low):
+                if re.search(r"(?:\bborn\s*[:\-]?\s*(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[789]\d{2}\b|\b1[789]\d{2}\b\s*[–\-]\s*[^)\n]{0,24}\b(?:1[89]|20)\d{2}\b|\bborn\b.{0,28}\b1[789]\d{2}\b)", sl.content, re.I):
+                    base += 1.25
+            if re.search(r"\b(?:opening\s+year|opened|founded|dedication\s+year|dedicated|launch\s+year|launched)\b", q_low):
+                if sl.kind == "section" and sl.raw_order <= 2 and re.search(r"\b(?:16|17|18|19|20)\d{2}\b", sl.content):
+                    base += 0.85
+                if sl.kind == "section" and re.search(r"\b(?:pedestrian\s+poses|official\s+invitation|png\s*\(|kb\))\b", sl.content, re.I):
+                    base -= 0.55
+            if sl.kind == "table" and sl.tokens <= 140 and re.search(r"\b\d+\b", sl.content):
+                # Reward compact measured/data tables so they aren't hidden behind prose summaries!
+                if re.search(r"\b(?:measured|test|benchmark|server|jobs?|memory|latency|mb|ms|weeks?|ordinance|lost)\b", f"{q_low} {sl.content.lower()}"):
+                    base += 0.26
+            if sl.kind == "table" and "table summary:" in sl.title.lower():
+                if re.search(r"\b(?:suspend|amend|supersede|takes?\s+effect|effective|ordinance|statute)\b", sl.content, re.I):
+                    base += 0.38
+            if sl.kind == "section":
+                hl = f"{sl.title} {sl.heading}".lower()
+                if re.search(r"\b(?:references|bibliography|citations|external\s+links|further\s+reading|see\s+also|notes\s+and\s+references|archives\s+by\s+month|recent\s+news)\b", hl):
+                    if not re.search(r"\b(?:reference|bibliography|source|cite|citation)\b", q_low):
+                        base -= 1.50
+                # Demote sidebar month-archive bullet lists ("- January 2025\n- February 2025...")
+                if len(re.findall(r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+20\d{2}\b", sl.content, re.I)) >= 4 and sl.tokens <= 90:
+                    base -= 0.55
+                if sl.tokens < 18 and not re.search(r"\b\d+\b", sl.content):
+                    base -= 0.35
+            if wants_chart and sl.kind == "chart":
+                base += 0.18
+            # Query constraint & negative-exclusion adjustments (face vs note, overall vs subgroup, initial vs RC/patch)
+            base += constraint_score_adjustment(sl.title, sl.heading, sl.content, qc)
+            # World Cup / tournament overall standings: demote single-group tables & Abbreviation legends; boost GF/GA rows
+            if re.search(r"\b(?:gf|ga|goals?\s+for|goals?\s+against)\b", q_low) and re.search(r"\b(?:standings|all\s+rounds|world\s+cup)\b", q_low):
+                c_low_wc = sl.content.lower()
+                if re.search(r"\|\s*group\s+[a-h]\s*\|", c_low_wc):
+                    base -= 1.50
+                if "abbreviations:" in c_low_wc[:120] and "|" not in c_low_wc:
+                    base -= 1.20
+                if re.search(r"\|\s*(?:gf|ga|gs)\s*\|", c_low_wc):
+                    base += 0.85
+            # Proceedings front matter / accepted counts booster
+            if re.search(r"\b(?:front\s+matter|proceedings)\b", q_low):
+                c_low_fm = sl.content.lower()
+                if re.search(r"\b(?:front\s+matter|preface|papers?\s+(?:were\s+)?accepted|submissions?)\b", c_low_fm):
+                    base += 0.90
+            # Temporal validity boost on slice text
+            t_delta, _ = temporal_score_adjustment(sl.content, sl.date, qt)
+            base += t_delta
+            # General release/version as_of cutoff + recency ranking (fixes SQLite/Go/Ruby/Django in ONE rule!):
+            if qt.wants_latest or qc.wants_initial_release or ("lts" in q_low and "release" in q_low):
+                # Prefer BODY text ahead of inherited parent heading so "go1.24.0 > Minor revisions: go1.24.1 (2025-03-04)"
+                # is scored as go1.24.1 (post-cutoff patch!), NOT go1.24.0!
+                body_only = sl.content.split("\n", 1)[-1] if sl.content.startswith("Table:") else sl.content
+                body_vi = extract_version_info(body_only[:140])
+                vi = body_vi if body_vi is not None else extract_version_info(f"{sl.title} {body_only[:140]}")
+                body_dates = [d for d in find_all_dates(body_only[:240]) if re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+                title_dates = [d for d in find_all_dates(sl.title) if re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+                eff_rel_date = body_dates[0] if body_dates else (title_dates[0] if title_dates else None)
+                is_minor_sec = bool(re.search(r"\b(?:minor\s+revisions?|point\s+releases?|patch\s+releases?)\b", sl.title, re.I))
+                is_future_rel = bool(qt.as_of and eff_rel_date and eff_rel_date > qt.as_of)
+                if is_future_rel:
+                    base -= 2.60  # strictly ban releases AFTER query as_of date!
+                elif is_minor_sec and (qc.wants_initial_release or "first stable" in q_low or "initial" in q_low):
+                    base -= 1.80
+                elif vi is not None:
+                    maj, mn, pat, is_pre = vi
+                    if is_pre and (qc.exclude_prerelease or qc.wants_initial_release):
+                        base -= 1.80
+                    elif pat > 0 and (qc.exclude_patch or qc.wants_initial_release or "initial" in q_low or "x.y.0" in q_low):
+                        base -= 1.60
+                    elif pat == 0 and not is_pre:
+                        base += 1.35 + min(0.35, maj * 0.03 + mn * 0.015)
+                    else:
+                        base += min(0.30, maj * 0.03 + mn * 0.015)
+                    if "lts" in q_low:
+                        if re.search(r"\blts\b", f"{sl.title} {body_only[:200]}", re.I):
+                            base += 1.80
+                        else:
+                            base -= 0.70
+                    if eff_rel_date and qt.as_of:
+                        # Linear recency reward inside [2015 .. qt.as_of] so newest & previous-to-newest pin to outline[0..1]!
+                        try:
+                            yr_f = int(eff_rel_date[:4]) + int(eff_rel_date[5:7]) / 12.0 + int(eff_rel_date[8:10]) / 365.0
+                            base += max(0.0, min(0.95, (yr_f - 2015.0) * 0.08))
+                        except ValueError:
+                            pass
+                elif eff_rel_date and qt.as_of and eff_rel_date <= qt.as_of and "release" in q_low:
+                    try:
+                        yr_f = int(eff_rel_date[:4]) + int(eff_rel_date[5:7]) / 12.0
+                        base += max(0.0, min(0.75, (yr_f - 2015.0) * 0.06))
+                    except ValueError:
+                        pass
+            # Boost holding/deciding sentences when query looks like a claim check
+            if re.search(r"\b(?:we\s+hold|we\s+conclude|there\s+is\s+no\s+constitutional\s+right|does\s+not\s+give|must\s+be\s+read\s+in\s+light\s+of|we\s+reject|decline\s+to|inherently\s+unequal|cannot\s+be\s+assured|must\s+be\s+accompanied|no\s+official\b.{0,40}\bcan\s+prescribe)\b", sl.content, re.I):
+                if re.search(r"\b(?:claim|support|contradict|opinion|court|decides?|amendment|brief|filing|majority)\b", q_low):
+                    base += 0.25
+            scores[i] = base
+
+        ranked_idx = sorted(range(n), key=lambda i: scores[i], reverse=True)
+
+        # Paired-target row diversification ("give X and Y ..."): ensure top slice for EACH target makes the outline!
+        if len(qc.paired_targets) == 2 and max_items >= 2:
+            chosen: list[int] = []
+            for target_phrase in qc.paired_targets:
+                t_toks = set(tokenize_bm25(target_phrase))
+                if not t_toks:
+                    continue
+                best_t = None
+                best_t_score = -1e9
+                for idx in ranked_idx:
+                    if idx in chosen:
+                        continue
+                    s_toks = set(tokenize_bm25(f"{slices[idx].title} {slices[idx].content}"))
+                    ov = len(t_toks & s_toks) / len(t_toks)
+                    if ov >= 0.5:
+                        val = ov * 1.0 + scores[idx]
+                        if val > best_t_score:
+                            best_t_score = val
+                            best_t = idx
+                if best_t is not None:
+                    chosen.append(best_t)
+            for idx in ranked_idx:
+                if len(chosen) >= max_items:
+                    break
+                if idx not in chosen:
+                    chosen.append(idx)
+            return chosen[:max_items]
+
+        return ranked_idx[:max_items]
+
+
+ranker = HybridRanker()

@@ -1,0 +1,47 @@
+[project]
+name = "web-orbit"
+version = "0.1.0"
+description = "Web Orbit — local agent-search/1 search engine for Hack the Flame 2.0 (Track 1)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "httpx[http2]>=0.27",
+    "python-dotenv>=1.0",
+    "selectolax>=0.3.21",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.3",
+    "pymupdf>=1.25",
+    "trafilatura>=2.0",
+    "htmldate>=1.9",
+    "dateparser>=1.2",
+    "rank-bm25>=0.2.2",
+    "numpy>=1.26,<3",
+    "sentence-transformers>=3.3",
+    "torch>=2.5",
+    "playwright>=1.49",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.setuptools]
+py-modules = ["server"]
+packages = ["engine"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    "ignore:SOCKS support in urllib3 requires the installation of optional dependencies",
+    "ignore:builtin type SwigPyPacked has no __module__ attribute:DeprecationWarning",
+    "ignore:builtin type SwigPyObject has no __module__ attribute:DeprecationWarning",
+    "ignore:builtin type swigvarlink has no __module__ attribute:DeprecationWarning",
+]
